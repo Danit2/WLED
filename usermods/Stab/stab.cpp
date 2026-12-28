@@ -7,7 +7,9 @@
  *   Sequenz (FPP)      danach bleibt der Stab dunkel, das Warteleuchten kommt erst nach einigen Minuten zurueck
  *   lange halten       Licht zieht sich zum Taster zurueck, dann schaltet der Anzeige-Chip die 5 V ab
  *   schwacher Akku     helle Bilder werden begrenzt, damit die Zellen nicht ueberlastet werden und die Show weiterlaeuft
- * Auf anderen Boards erkennt der Usermod, dass die Platine fehlt, gibt seine Pins wieder frei und tut nichts.
+ *   kein WLAN          die beiden Enden blinken blau (bei schwachem Akku rot), statt ruhig zu leuchten
+ * Auf anderen Boards erkennt der Usermod, dass die Platine fehlt, und gibt seine Pins wieder frei. Dann zeigt er nur das
+ * Warteleuchten mit dem WLAN-Licht (Einstellung wlan-licht), ohne Akkustand und ohne Taster.
  * Der Anzeige-Chip meldet den Taster ueber kurze Low-Pulse (0.2 ms) auf EN_LINK: 1 = tippen, 2 = geht aus.
  */
 #ifndef STAB_AKKU_PIN
@@ -29,6 +31,8 @@ class UsermodStab : public Usermod {
     int16_t korrekturMv = 0;
     uint16_t dimmenAb = 3400;                                                  // mV unter Last, 0 = nie
     bool enabled = true, gestartet = false, bereit = false, leitungHoch = false, eigeneAenderung = false, gedimmt = false;
+    bool ohnePlatine = false;                                                  // anderes Board: nur Warteleuchten und WLAN-Licht
+    StabLogik::Bild altesBild = StabLogik::AUS;
     float mv = 0;                                                              // gemittelte Akkuspannung
     uint32_t letzteMessung = 0, letztesBild = 0, leitungSeit = 0, showEnde = 0, startZeit = 0;
     static const char _name[];
@@ -49,7 +53,7 @@ class UsermodStab : public Usermod {
       if (sofort || (!logik.show && millis() - showEnde > 3000)) logik.setzeProzent(stabProzent(mv));
     }
     void anschalten() {                                                        // Stab geht ein
-      messen(true); logik.start(); startZeit = millis();
+      messen(true); logik.setzeWlan(WLED_CONNECTED, millis(), true); logik.start(); startZeit = millis();
       if (!bri) { eigeneAenderung = true; toggleOnOff(); stateUpdated(CALL_MODE_NO_NOTIFY); eigeneAenderung = false; }   // sonst bliebe alles dunkel
     }
     void showPruefen(uint32_t jetzt) {
@@ -87,10 +91,10 @@ class UsermodStab : public Usermod {
       if (tPin >= 0) { if (bereit) detachInterrupt(digitalPinToInterrupt(tPin)); PinManager::deallocatePin(tPin, PinOwner::UM_Unspecified); }
       if (aPin >= 0) PinManager::deallocatePin(aPin, PinOwner::UM_Unspecified);
       if (gedimmt) { BusManager::setBrightness(min(255U, (unsigned)strip.getBrightness() * briMultiplier / 100U)); gedimmt = false; }
-      aPin = -1; tPin = -1; stabPin = -1; bereit = false;
+      aPin = -1; tPin = -1; stabPin = -1; bereit = false; ohnePlatine = false;
     }
     // Laeuft WLED auf der Stab-Platine?  Dort liegt am Taster-Pin immer ein festes Signal (U12 ueber 1 kOhm) und am Akku-Pin die
-    // halbe Akkuspannung. Folgt der Taster-Pin den internen Pull-Widerstaenden, haengt nichts daran: anderes Board, nichts tun.
+    // halbe Akkuspannung. Folgt der Taster-Pin den internen Pull-Widerstaenden, haengt nichts daran: anderes Board.
     bool platineErkannt() {
       if (tPin >= 0) {
         bool fest = false;
@@ -108,21 +112,36 @@ class UsermodStab : public Usermod {
       }
       return true;
     }
+    bool platineStarten() {
+      // Nur weitermachen, wenn alle eingestellten Pins frei sind, sonst gehoert das Board jemand anderem
+      if (akkuPin >= 0 && digitalPinToAnalogChannel(akkuPin) >= 0 && PinManager::allocatePin(akkuPin, false, PinOwner::UM_Unspecified)) aPin = akkuPin;
+      if (tasterPin >= 0 && PinManager::allocatePin(tasterPin, false, PinOwner::UM_Unspecified)) tPin = tasterPin;
+      if (aPin != akkuPin || tPin != tasterPin) return false;
+      if (aPin >= 0) pinMode(aPin, INPUT);
+      if (!platineErkannt()) return false;
+      if (tPin >= 0) { stabPin = tPin; attachInterrupt(digitalPinToInterrupt(tPin), stabFlanke, CHANGE); }
+      return true;
+    }
+    static bool nurDigitaleLeds() {                                            // LED-Streifen, keine Matrix-Panels oder PWM-Lampen
+      const unsigned n = BusManager::getNumBusses();
+      for (unsigned b = 0; b < n; b++) { const Bus *bus = BusManager::getBus(b); if (!bus || !bus->isDigital()) return false; }
+      return n > 0;
+    }
 
   public:
     void setup() override {
       gestartet = true;
       if (!enabled || bereit) return;
-      // Nur weitermachen, wenn alle eingestellten Pins frei sind, sonst gehoert das Board jemand anderem
-      if (akkuPin >= 0 && digitalPinToAnalogChannel(akkuPin) >= 0 && PinManager::allocatePin(akkuPin, false, PinOwner::UM_Unspecified)) aPin = akkuPin;
-      if (tasterPin >= 0 && PinManager::allocatePin(tasterPin, false, PinOwner::UM_Unspecified)) tPin = tasterPin;
-      if (aPin != akkuPin || tPin != tasterPin) { pinsFrei(); return; }
-      if (aPin >= 0) pinMode(aPin, INPUT);
-      if (!platineErkannt()) { pinsFrei(); return; }
-      if (tPin >= 0) { stabPin = tPin; attachInterrupt(digitalPinToInterrupt(tPin), stabFlanke, CHANGE); }
+      if (!platineStarten()) {
+        pinsFrei();
+        if (!logik.wlanLicht || !nurDigitaleLeds()) return;
+        ohnePlatine = true;
+      }
+      logik.akku = aPin >= 0;
       stabPulse.leeren(); bereit = true;
       leitungHoch = tPin < 0 || digitalRead(tPin);
       messen(true);
+      logik.setzeWlan(WLED_CONNECTED, millis(), true);
       if (leitungHoch) logik.start(); else logik.aus();
       startZeit = millis();
     }
@@ -148,8 +167,12 @@ class UsermodStab : public Usermod {
       // 3. Show: jede Echtzeit-Quelle, also FSEQ ueber FPP, E1.31, DDP usw.
       showPruefen(jetzt);
 
-      if (jetzt - letzteMessung > 250) { letzteMessung = jetzt; messen(false); }
+      if (jetzt - letzteMessung > 250) {
+        letzteMessung = jetzt; messen(false);
+        if (logik.setzeWlan(WLED_CONNECTED, jetzt)) strip.trigger();
+      }
       logik.takt(jetzt);
+      if (logik.bild != altesBild) { altesBild = logik.bild; strip.trigger(); }
       if (logik.bewegt() && jetzt - letztesBild > 30) { letztesBild = jetzt; strip.trigger(); }
     }
 
@@ -189,6 +212,7 @@ class UsermodStab : public Usermod {
       JsonObject user = root["u"]; if (user.isNull()) user = root.createNestedObject("u");
       JsonArray a = user.createNestedArray(F("Stab-Akku"));
       if (!bereit) { a.add(F("keine Stab-Platine erkannt")); return; }
+      if (ohnePlatine) { a.add(F("keine Stab-Platine, nur WLAN-Licht")); return; }
       if (aPin < 0) { a.add(F("nicht gemessen")); return; }
       char s[36]; snprintf_P(s, sizeof(s), PSTR("%u %% (%.2f V)%s"), logik.prozent, mv / 1000.0f, gedimmt ? ", gedimmt" : ""); a.add(s);
     }
@@ -200,13 +224,14 @@ class UsermodStab : public Usermod {
       o[F("balken-dauer")] = logik.balkenSekunden; o[F("balken-helligkeit")] = logik.balkenHell;
       o[F("warteleuchten")] = logik.warteleuchten; o[F("warte-helligkeit")] = logik.warteHell;
       o[F("warten-zurueck-nach")] = logik.zurueckMinuten; o[F("taster-am-ende")] = logik.tasterAmEnde;
-      o[F("dimmen-ab-mv")] = dimmenAb;
+      o[F("dimmen-ab-mv")] = dimmenAb;        o[F("wlan-licht")] = logik.wlanLicht;
     }
     void appendConfigData() override {
       oappend(F("addInfo('Stab:korrektur-mv',1,'mV');addInfo('Stab:orange-unter',1,'%');addInfo('Stab:rot-unter',1,'%');"));
       oappend(F("addInfo('Stab:balken-dauer',1,'s');addInfo('Stab:balken-helligkeit',1,'%');addInfo('Stab:warte-helligkeit',1,'%');"));
       oappend(F("addInfo('Stab:warten-zurueck-nach',1,'min nach der letzten Sequenz, 0 = nie');"));
       oappend(F("addInfo('Stab:dimmen-ab-mv',1,'mV, begrenzt helle Bilder bei schwachem Akku, 0 = nie');"));
+      oappend(F("addInfo('Stab:wlan-licht',1,'Enden blinken, solange das WLAN fehlt');"));
     }
     bool readFromConfig(JsonObject &root) override {
       JsonObject o = root[FPSTR(_name)]; bool ok = !o.isNull();
@@ -227,9 +252,11 @@ class UsermodStab : public Usermod {
       if (dimmenAb) dimmenAb = constrain(dimmenAb, 3000, 3700);
       logik.balkenHell = min((int)logik.balkenHell, 30);                       // mehr braucht nur unnoetig Strom
       logik.warteHell = min((int)logik.warteHell, 10);
-      const bool neu = a != akkuPin || t != tasterPin || !enabled || !bereit;
+      const bool alt = logik.wlanLicht;
+      ok &= getJsonValue(o[F("wlan-licht")], logik.wlanLicht, true);
+      const bool neu = a != akkuPin || t != tasterPin || !enabled || !bereit || (ohnePlatine && alt != logik.wlanLicht);
       akkuPin = a; tasterPin = t;
-      if (gestartet && neu) { pinsFrei(); setup(); }                           // Einstellungen im Betrieb geaendert
+      if (gestartet && neu) { pinsFrei(); setup(); strip.trigger(); }          // Einstellungen im Betrieb geaendert
       return ok;
     }
     uint16_t getId() override { return USERMOD_ID_UNSPECIFIED; }

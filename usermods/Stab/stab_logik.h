@@ -14,21 +14,23 @@ class StabLogik {
     uint8_t  warteHell = 3;                          // Prozent
     uint16_t zurueckMinuten = 10;                    // 0 = nie
     bool     tasterAmEnde = true;                    // Taster-Kopf ist das Ende der LED-Kette
+    bool     wlanLicht = true;                       // ohne WLAN blinken die Enden, statt ruhig zu leuchten
 
     // ---- Zustand ----
-    enum Bild : uint8_t { AUS, BALKEN, RUHE, AUSGEHEN };
+    enum Bild : uint8_t { AUS, BALKEN, RUHE, AUSGEHEN, MELDEN };   // MELDEN = Enden kurz zeigen, auch auf der dunklen Buehne
     enum Grund : uint8_t { WARTEN, DUNKEL, HAND };   // was in Ruhe gilt.  HAND = jemand bedient WLED selbst
     Bild  bild = AUS;
     Grund grund = WARTEN;
     bool  show = false;
+    bool  akku = true;                               // false = keine Akkumessung, also nie einen Balken zeigen
     uint8_t prozent = 50;
 
-    void start() { grund = WARTEN; show = false; dunkelSeit = 0; setze(BALKEN); }           // Stab eingeschaltet
+    void start() { grund = WARTEN; show = false; dunkelSeit = 0; setze(akku ? BALKEN : RUHE); }   // Stab eingeschaltet
     void aus()   { bild = AUS; show = false; }                                              // 5 V sind weg (ESP lebt nur am USB)
     void pulse(uint8_t n) {                                                                 // Meldung vom Taster
       if (bild == AUS || bild == AUSGEHEN) return;
       if (n >= 2) setze(AUSGEHEN);
-      else if (n == 1 && !show) setze(BALKEN);                                              // die Show wird nie gestoert
+      else if (n == 1 && !show) setze(akku ? BALKEN : MELDEN);                                           // die Show wird nie gestoert
     }
     void showLaeuft(bool ja, uint32_t jetzt) {
       if (bild == AUS) { show = ja; return; }
@@ -40,6 +42,17 @@ class StabLogik {
       if (show) return;
       if (ja) grund = HAND; else if (grund == HAND) { grund = DUNKEL; dunkelSeit = jetzt; }
     }
+    // Aussetzer unter 5 s zaehlen nicht, sonst flackert es.  true = Anzeige hat sich geaendert
+    bool setzeWlan(bool ja, uint32_t jetzt, bool sofort = false) {
+      const bool alt = wlan;
+      if (ja) { wlan = true; wegGemerkt = false; }
+      else if (sofort) wlan = false;
+      else if (wlan) {
+        if (!wegGemerkt) { wegGemerkt = true; wegSeit = jetzt; }
+        else if (jetzt - wegSeit > 5000) { wlan = false; wegGemerkt = false; }
+      }
+      return wlan != alt;
+    }
     void setzeProzent(uint8_t p) { prozent = p; if (p < rotUnter) rot = true; else if (p >= rotUnter + 3) rot = false; }
 
     void takt(uint32_t jetzt) {
@@ -47,11 +60,14 @@ class StabLogik {
       // Nach dem Ausschalt-Licht fallen nach 1 s die 5 V weg. Laeuft der ESP dann immer noch, war die Meldung falsch:
       // zurueck zum vorherigen Bild, damit der Stab nicht mitten in der Show dunkel bleibt.
       if (bild == AUSGEHEN && jetzt - t0 > 2000) bild = RUHE;
-      if (bild == BALKEN && jetzt - t0 > balkenSekunden * 1000UL + 600) bild = RUHE;
+      if (bild == MELDEN && jetzt - t0 > 3000) bild = RUHE;
+      if (bild == BALKEN && jetzt - t0 > balkenSekunden * 1000UL + 600) {
+        if (grund == DUNKEL && sucht()) setze(MELDEN); else bild = RUHE;                    // im Dunkeln blinkt es nur auf Nachfrage
+      }
       if (grund == DUNKEL && !show && zurueckMinuten && jetzt - dunkelSeit > zurueckMinuten * 60000UL) grund = WARTEN;
     }
     // Muss fuer eine Animation laufend neu gezeichnet werden?
-    bool bewegt() const { return bild == BALKEN || bild == AUSGEHEN || (bild == RUHE && grund == WARTEN && warteleuchten && !show); }
+    bool bewegt() const { return bild == BALKEN || bild == AUSGEHEN || bild == MELDEN || (bild == RUHE && grund == WARTEN && (warteleuchten || sucht()) && !show); }
 
     void beginneBild(uint32_t jetzt) { if (neu) { t0 = jetzt; neu = false; } }              // Zeit zaehlt erst ab dem ersten Bild
     // true = Pixel uebermalen, false = WLED bestimmt
@@ -73,20 +89,22 @@ class StabLogik {
         else                          f = mal(255, 0, 0, balkenHell);
         return true;
       }
-      if (grund == HAND) return false;
-      if (grund == WARTEN && warteleuchten) {
+      if (grund == HAND && bild != MELDEN) return false;
+      if (bild == MELDEN || (grund == WARTEN && (warteleuchten || sucht()))) {
         const uint16_t e = d < n - 1 - d ? d : n - 1 - d;                                   // Abstand vom naeheren Ende
         if (e < 3) {
-          const float h = warteHell * (1.0f - 0.25f * e) * (1.0f + 0.35f * sinf(t / 900.0f));
-          f = rot ? mal(255, 0, 0, h) : mal(200, 215, 255, h);
+          float h = warteHell * (1.0f - 0.25f * e);
+          if (sucht()) h = (t / 600) % 2 ? 0 : 2 * h;                                       // blinkt = kein WLAN, ruhig = verbunden
+          f = rot ? mal(255, 0, 0, h) : sucht() ? mal(0, 70, 255, h) : mal(200, 215, 255, h);
         }
       }
       return true;                                                                          // sonst schwarz
     }
 
   private:
-    uint32_t t0 = 0, dunkelSeit = 0;
-    bool neu = true, rot = false;
+    uint32_t t0 = 0, dunkelSeit = 0, wegSeit = 0;
+    bool neu = true, rot = false, wlan = false, wegGemerkt = false;
+    bool sucht() const { return wlanLicht && !wlan; }
     void setze(Bild b) { bild = b; neu = true; }
     static StabFarbe mal(float r, float g, float b, float proz) { const float k = proz / 100.0f; return {r * k, g * k, b * k}; }
 };
