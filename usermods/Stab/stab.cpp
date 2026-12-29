@@ -1,16 +1,18 @@
 #include "wled.h"
 #include "stab_logik.h"
 /*
- * Usermod "Stab": Anzeige und Bedienung fuer den LED-Majorettenstab (eigene Platine ab Schaltplan 1.0)
- *   Einschalten        Akkustand als Balken ueber den ganzen Stab, danach schwaches Warteleuchten an beiden Enden
+ * Usermod "Stab": Anzeige und Bedienung fuer den LED-Majorettenstab (eigene Platine ab Schaltplan 1.2)
+ *   Einschalten        jede Haelfte zeigt den Akku in ihrem Kopf als Balken, danach schwaches Warteleuchten an beiden Enden
  *   kurz tippen        Balken (nicht waehrend einer Show)
  *   Sequenz (FPP)      danach bleibt der Stab dunkel, das Warteleuchten kommt erst nach einigen Minuten zurueck
  *   lange halten       Licht zieht sich zum Taster zurueck, dann schaltet der Anzeige-Chip die 5 V ab
- *   schwacher Akku     helle Bilder werden begrenzt, damit die Zellen nicht ueberlastet werden und die Show weiterlaeuft
+ *   schwacher Akku     helle Bilder werden begrenzt, damit die Zellen nicht ueberlastet werden und die Show weiterlaeuft.
+ *                      Der schwaechere Akku bestimmt, damit beide Haelften gleich hell bleiben
  *   kein WLAN          die beiden Enden blinken blau (bei schwachem Akku rot), statt ruhig zu leuchten
  * Auf anderen Boards erkennt der Usermod, dass die Platine fehlt, und gibt seine Pins wieder frei. Dann zeigt er nur das
  * Warteleuchten mit dem WLAN-Licht (Einstellung wlan-licht), ohne Akkustand und ohne Taster.
  * Der Anzeige-Chip meldet den Taster ueber kurze Low-Pulse (0.2 ms) auf EN_LINK: 1 = tippen, 2 = geht aus.
+ * The chip in the button head also reports the voltage of its own cell with two longer pulses, see StabPulse.
  */
 #ifndef STAB_AKKU_PIN
   #define STAB_AKKU_PIN 1
@@ -33,8 +35,10 @@ class UsermodStab : public Usermod {
     bool enabled = true, gestartet = false, bereit = false, leitungHoch = false, eigeneAenderung = false, gedimmt = false;
     bool ohnePlatine = false;                                                  // anderes Board: nur Warteleuchten und WLAN-Licht
     StabLogik::Bild altesBild = StabLogik::AUS;
-    float mv = 0;                                                              // gemittelte Akkuspannung
-    uint32_t letzteMessung = 0, letztesBild = 0, leitungSeit = 0, showEnde = 0, startZeit = 0;
+    float mv = 0;                                                              // gemittelte Akkuspannung (Kopf A)
+    float mvB = 0, zielB = 0;                                                  // cell B: smoothed and last reported, 0 = unknown
+    uint8_t leitungAnders = 0;
+    uint32_t gemeldetB = 0, letzteMessung = 0, letztesBild = 0, leitungSeit = 0, showEnde = 0, startZeit = 0;
     static const char _name[];
 
     // Akkuspannung in mV, Teiler 470k / 470k.  0 = keine Messung: WLED liefert 0, wenn der ADC gerade besetzt ist
@@ -52,6 +56,21 @@ class UsermodStab : public Usermod {
       // Unter Last bricht die Spannung ein. Der Prozentwert folgt darum nur, wenn gerade keine Show laeuft.
       if (sofort || (!logik.show && millis() - showEnde > 3000)) logik.setzeProzent(stabProzent(mv));
     }
+    // Voltage of cell B as reported by the indicator chip in the button head
+    void messenB(uint32_t jetzt) {
+      if (const uint16_t neu = stabPulse.stand()) {
+        zielB = neu; gemeldetB = jetzt;
+        if (mvB == 0) mvB = neu;
+        if (!logik.bekanntB || (!logik.show && jetzt - showEnde > 3000)) {
+          const bool ersteMeldung = !logik.bekanntB;
+          logik.setzeProzentB(stabProzent(neu), jetzt);
+          if (ersteMeldung) strip.trigger();
+        }
+      }
+      if (mvB != 0 && jetzt - gemeldetB > 20000) vergessenB();                 // chip or wire failed: keep going with cell A alone
+    }
+    void vergessenB() { mvB = zielB = 0; logik.vergissB(); }
+    float mvSchwach() const { return mvB != 0 && mvB < mv ? mvB : mv; }
     void anschalten() {                                                        // Stab geht ein
       messen(true); logik.setzeWlan(WLED_CONNECTED, millis(), true); logik.start(); startZeit = millis();
       if (!bri) { eigeneAenderung = true; toggleOnOff(); stateUpdated(CALL_MODE_NO_NOTIFY); eigeneAenderung = false; }   // sonst bliebe alles dunkel
@@ -64,7 +83,7 @@ class UsermodStab : public Usermod {
     // Strom des fertigen Bildes schaetzen (wie die Begrenzung von WLED) und bei schwachem Akku tiefer begrenzen.
     // Aendert nur die Helligkeit der Ausgaenge fuer dieses Bild, keine Einstellung von WLED.
     void stromBegrenzen() {
-      const float anteil = aPin < 0 ? 1.0f : stabStromAnteil(mv, dimmenAb);
+      const float anteil = aPin < 0 ? 1.0f : stabStromAnteil(mvSchwach(), dimmenAb);
       const uint8_t hell = min(255U, (unsigned)strip.getBrightness() * briMultiplier / 100U);   // wie scaledBri(), das es nicht in jeder WLED-Version gibt
       float k = 1.0f;
       if (anteil < 1.0f) {
@@ -138,7 +157,7 @@ class UsermodStab : public Usermod {
         ohnePlatine = true;
       }
       logik.akku = aPin >= 0;
-      stabPulse.leeren(); bereit = true;
+      stabPulse.leeren(); vergessenB(); leitungAnders = 0; bereit = true;
       leitungHoch = tPin < 0 || digitalRead(tPin);
       messen(true);
       logik.setzeWlan(WLED_CONNECTED, millis(), true);
@@ -152,11 +171,13 @@ class UsermodStab : public Usermod {
 
       // 1. Ist der Stab eingeschaltet? (am USB lebt der ESP auch bei ausgeschaltetem Stab)
       const bool hoch = tPin < 0 || digitalRead(tPin);
-      if (hoch == leitungHoch) leitungSeit = jetzt;
-      else if (jetzt - leitungSeit > 60) {
-        leitungHoch = hoch; leitungSeit = jetzt; stabPulse.leeren();
+      // Several readings in a row: a single one could hit a pulse just when the loop was held up for more than 60 ms
+      if (hoch == leitungHoch) { leitungSeit = jetzt; leitungAnders = 0; }
+      else if (++leitungAnders > 3 && jetzt - leitungSeit > 60) {
+        leitungHoch = hoch; leitungSeit = jetzt; leitungAnders = 0; stabPulse.leeren(); vergessenB();
         if (hoch) anschalten(); else { logik.aus(); strip.trigger(); }
       }
+      if (leitungAnders > 200) leitungAnders = 200;
       if (leitungHoch && !bri && logik.grund != StabLogik::HAND && jetzt - startZeit < 1000) anschalten();
 
       // 2. Pulse vom Taster, erst auswerten, wenn keiner mehr kommt
@@ -166,9 +187,11 @@ class UsermodStab : public Usermod {
 
       // 3. Show: jede Echtzeit-Quelle, also FSEQ ueber FPP, E1.31, DDP usw.
       showPruefen(jetzt);
+      if (leitungHoch) messenB(jetzt);
 
       if (jetzt - letzteMessung > 250) {
         letzteMessung = jetzt; messen(false);
+        mvB += (zielB - mvB) / 8;                                              // same speed as cell A, so the brightness never jumps
         if (logik.setzeWlan(WLED_CONNECTED, jetzt)) strip.trigger();
       }
       logik.takt(jetzt);
@@ -210,11 +233,17 @@ class UsermodStab : public Usermod {
     void addToJsonInfo(JsonObject &root) override {
       if (!enabled) return;
       JsonObject user = root["u"]; if (user.isNull()) user = root.createNestedObject("u");
-      JsonArray a = user.createNestedArray(F("Stab-Akku"));
-      if (!bereit) { a.add(F("keine Stab-Platine erkannt")); return; }
-      if (ohnePlatine) { a.add(F("keine Stab-Platine, nur WLAN-Licht")); return; }
-      if (aPin < 0) { a.add(F("nicht gemessen")); return; }
-      char s[36]; snprintf_P(s, sizeof(s), PSTR("%u %% (%.2f V)%s"), logik.prozent, mv / 1000.0f, gedimmt ? ", gedimmt" : ""); a.add(s);
+      if (!bereit || ohnePlatine || aPin < 0) {
+        JsonArray a = user.createNestedArray(F("Stab-Akku"));
+        a.add(!bereit ? F("keine Stab-Platine erkannt") : ohnePlatine ? F("keine Stab-Platine, nur WLAN-Licht") : F("nicht gemessen"));
+        return;
+      }
+      char s[36];
+      snprintf_P(s, sizeof(s), PSTR("%u %% (%.2f V)%s"), logik.prozent[StabLogik::KOPF_A], mv / 1000.0f, gedimmt ? ", gedimmt" : "");
+      user.createNestedArray(F("Akku USB-Kopf")).add(s);
+      JsonArray b = user.createNestedArray(F("Akku Taster-Kopf"));
+      if (mvB == 0) { b.add(leitungHoch ? F("keine Meldung") : F("Stab ist aus")); return; }
+      snprintf_P(s, sizeof(s), PSTR("%u %% (%.2f V)"), logik.prozent[StabLogik::KOPF_B], mvB / 1000.0f); b.add(s);
     }
 
     void addToConfig(JsonObject &root) override {
